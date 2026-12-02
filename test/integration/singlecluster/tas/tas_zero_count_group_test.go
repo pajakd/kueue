@@ -28,9 +28,11 @@ import (
 	kueue "sigs.k8s.io/kueue/apis/kueue/v1beta2"
 	"sigs.k8s.io/kueue/pkg/constants"
 	"sigs.k8s.io/kueue/pkg/features"
+	utiltas "sigs.k8s.io/kueue/pkg/util/tas"
 	utiltestingapi "sigs.k8s.io/kueue/pkg/util/testing/v1beta2"
 	testingnode "sigs.k8s.io/kueue/pkg/util/testingjobs/node"
 	"sigs.k8s.io/kueue/pkg/workload"
+	"sigs.k8s.io/kueue/pkg/workloadslicing"
 	"sigs.k8s.io/kueue/test/util/behavioral"
 	"sigs.k8s.io/kueue/test/util/behavioral/integration"
 )
@@ -243,6 +245,80 @@ var _ = ginkgo.Describe("Topology Aware Scheduling with zero-count grouped PodSe
 				g.Expect(workers.ResourceUsage).To(gomega.Equal(corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("0")}))
 				g.Expect(workers.TopologyAssignment).To(gomega.BeNil())
 				g.Expect(leader.TopologyAssignment).NotTo(gomega.BeNil())
+			}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
+		})
+	})
+
+	ginkgo.It("should admit an elastic replacement slice scaling leader from zero while workers keep count", func() {
+		features.SetFeatureGateDuringTest(ginkgo.GinkgoTB(), features.ElasticJobsViaWorkloadSlicesWithTAS, true)
+
+		ginkgo.By("adding a larger node on the large flavor and raising its quota")
+		large2 := testingnode.MakeNode("large-2").
+			Label("node-group", "large").Label(corev1.LabelHostname, "large-2").
+			StatusAllocatable(corev1.ResourceList{
+				corev1.ResourceCPU:  resource.MustParse("6"),
+				corev1.ResourcePods: resource.MustParse("10"),
+			}).Ready().Obj()
+		integration.CreateNodesWithStatus(ctx, k8sClient, []corev1.Node{*large2})
+		nodes = append(nodes, *large2)
+
+		gomega.Eventually(func(g gomega.Gomega) {
+			g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(cq), cq)).To(gomega.Succeed())
+			for i := range cq.Spec.ResourceGroups[0].Flavors {
+				if cq.Spec.ResourceGroups[0].Flavors[i].Name == "large" {
+					cq.Spec.ResourceGroups[0].Flavors[i].Resources[0].NominalQuota = resource.MustParse("8")
+				}
+			}
+			g.Expect(k8sClient.Update(ctx, cq)).To(gomega.Succeed())
+		}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
+
+		var original *kueue.Workload
+		ginkgo.By("admitting the original elastic slice with zero leader and two workers", func() {
+			original = utiltestingapi.MakeWorkload("original", ns.Name).Queue("queue").
+				Annotation(constants.ElasticJobAnnotation, "true").
+				PodSets(
+					*utiltestingapi.MakePodSet("leader", 0).Request(corev1.ResourceCPU, "2").
+						UnconstrainedTopologyRequest().PodSetGroup("ranks").Obj(),
+					*utiltestingapi.MakePodSet("workers", 2).Request(corev1.ResourceCPU, "3").
+						UnconstrainedTopologyRequest().PodSetGroup("ranks").Obj(),
+				).Obj()
+			behavioral.MustCreate(ctx, k8sClient, original)
+			behavioral.ExpectWorkloadsToBeAdmitted(ctx, k8sClient, original)
+			gomega.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(original), original)).To(gomega.Succeed())
+			gomega.Expect(podSetAssignmentByName(original, "leader").TopologyAssignment).To(gomega.BeNil())
+			gomega.Expect(topologyAssignmentByName(gomega.Default, original, "workers")).To(gomega.BeComparableTo(&utiltas.TopologyAssignment{
+				Levels:  []string{corev1.LabelHostname},
+				Domains: []utiltas.TopologyDomainAssignment{{Values: []string{"large-2"}, Count: 2}},
+			}))
+		})
+
+		var replacement *kueue.Workload
+		ginkgo.By("creating a replacement slice that scales leader to one while workers stay at two", func() {
+			replacement = utiltestingapi.MakeWorkload("replacement", ns.Name).Queue("queue").
+				Annotation(constants.ElasticJobAnnotation, "true").
+				Annotation(workloadslicing.WorkloadSliceReplacementFor, string(workload.Key(original))).
+				Annotation(kueue.WorkloadSliceNameAnnotation, original.Name).
+				PodSets(
+					*utiltestingapi.MakePodSet("leader", 1).Request(corev1.ResourceCPU, "2").
+						UnconstrainedTopologyRequest().PodSetGroup("ranks").Obj(),
+					*utiltestingapi.MakePodSet("workers", 2).Request(corev1.ResourceCPU, "3").
+						UnconstrainedTopologyRequest().PodSetGroup("ranks").Obj(),
+				).Obj()
+			behavioral.MustCreate(ctx, k8sClient, replacement)
+		})
+
+		ginkgo.By("admitting the replacement slice with leader on large and workers on large-2", func() {
+			behavioral.ExpectWorkloadsToBeAdmitted(ctx, k8sClient, replacement)
+			gomega.Eventually(func(g gomega.Gomega) {
+				g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(replacement), replacement)).To(gomega.Succeed())
+				g.Expect(topologyAssignmentByName(g, replacement, "leader")).To(gomega.BeComparableTo(&utiltas.TopologyAssignment{
+					Levels:  []string{corev1.LabelHostname},
+					Domains: []utiltas.TopologyDomainAssignment{{Values: []string{"large"}, Count: 1}},
+				}))
+				g.Expect(topologyAssignmentByName(g, replacement, "workers")).To(gomega.BeComparableTo(&utiltas.TopologyAssignment{
+					Levels:  []string{corev1.LabelHostname},
+					Domains: []utiltas.TopologyDomainAssignment{{Values: []string{"large-2"}, Count: 2}},
+				}))
 			}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
 		})
 	})
