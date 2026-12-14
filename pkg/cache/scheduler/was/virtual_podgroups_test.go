@@ -88,6 +88,41 @@ func TestVirtualGroupName_LongNamePreservesHashSuffix(t *testing.T) {
 	}
 }
 
+func TestBuildVirtualPodGroups_LongPodSetGroupName(t *testing.T) {
+	// 228 characters is within the Workload CRD maxLength (256) and non-numeric.
+	longGroup := strings.Repeat("a", 228)
+	wl := utiltestingapi.MakeWorkload("wl", "default").
+		PodSets(
+			*utiltestingapi.MakePodSet("leader", 1).
+				RequiredTopologyRequest("cloud.provider.com/rack").
+				PodSetGroup(longGroup).
+				Obj(),
+			*utiltestingapi.MakePodSet("worker", 1).
+				RequiredTopologyRequest("cloud.provider.com/rack").
+				PodSetGroup(longGroup).
+				Obj(),
+		).
+		Obj()
+
+	vpgs, err := BuildVirtualPodGroups(wl)
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if vpgs == nil {
+		t.Fatalf("expected non-nil WorkloadVirtualPodGroups")
+	}
+	for _, pg := range vpgs.PodGroups {
+		if len(pg.Name) > maxPodNameLength {
+			t.Errorf("PodGroup name length %d exceeds maxPodNameLength %d: %q", len(pg.Name), maxPodNameLength, pg.Name)
+		}
+	}
+	for _, cpg := range vpgs.CompositePodGroups {
+		if len(cpg.Name) > maxPodNameLength {
+			t.Errorf("CompositePodGroup name length %d exceeds maxPodNameLength %d: %q", len(cpg.Name), maxPodNameLength, cpg.Name)
+		}
+	}
+}
+
 func testPG(wlName, groupID, topology string, count int32, parentGroupID string) *schedulingv1beta1.PodGroup {
 	pg := newVPG(virtualGroupName("pg", wlName, groupID), "default", topology, count)
 	if parentGroupID != "" {
