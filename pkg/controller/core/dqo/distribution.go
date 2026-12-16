@@ -294,44 +294,111 @@ func calculateAllocations(
 	return allocatedQuantities
 }
 
-type effectiveQuotaTarget struct {
-	obj           client.Object
-	kind          kueuealpha.SubtreeRootRefKind
-	final         *kueue.EffectiveQuotaStatus
-	raised        *kueue.EffectiveQuotaStatus
-	increasedKeys []quotaKey
-	decreasedKeys []quotaKey
-	pass1Failed   bool
-	expiration    time.Time
+// effectiveQuotasUpdate is the planned update of status.effectiveQuotas of one
+// ClusterQueue or Cohort.
+type effectiveQuotasUpdate struct {
+	obj  client.Object
+	kind kueuealpha.SubtreeRootRefKind
+	// status points to status.effectiveQuotas of obj.
+	status **kueue.EffectiveQuotaStatus
+	// final is the distributed effective quotas.
+	final *kueue.EffectiveQuotaStatus
+	// current holds the quotas that the scheduler uses now, by flavor and resource.
+	current map[quotaKey]kueue.ResourceQuota
+	// increased and decreased list the flavor and resource pairs whose nominal
+	// quota is higher or lower in final than in current.
+	increased, decreased []quotaKey
 }
 
-func (t *effectiveQuotaTarget) status() *kueue.EffectiveQuotaStatus {
-	switch o := t.obj.(type) {
-	case *kueue.ClusterQueue:
-		return o.Status.EffectiveQuotas
-	case *kueue.Cohort:
-		return o.Status.EffectiveQuotas
+// planEffectiveQuotasUpdate compares final with the quotas that the scheduler uses
+// now: status.effectiveQuotas while it is active, and spec.resourceGroups otherwise.
+func planEffectiveQuotasUpdate(
+	obj client.Object,
+	kind kueuealpha.SubtreeRootRefKind,
+	status **kueue.EffectiveQuotaStatus,
+	currentResourceGroups []kueue.ResourceGroup,
+	final *kueue.EffectiveQuotaStatus,
+) effectiveQuotasUpdate {
+	update := effectiveQuotasUpdate{
+		obj:     obj,
+		kind:    kind,
+		status:  status,
+		final:   final,
+		current: indexResourceQuotas(currentResourceGroups),
 	}
-	return nil
+	finalQuotas := indexResourceQuotas(final.ResourceGroups)
+	for key, quota := range finalQuotas {
+		switch quota.NominalQuota.Cmp(update.current[key].NominalQuota) {
+		case 1:
+			update.increased = append(update.increased, key)
+		case -1:
+			update.decreased = append(update.decreased, key)
+		}
+	}
+	// A flavor or resource that spec.resourceGroups no longer lists loses its quota.
+	for key, quota := range update.current {
+		if _, found := finalQuotas[key]; !found && quota.NominalQuota.Sign() > 0 {
+			update.decreased = append(update.decreased, key)
+		}
+	}
+	return update
 }
 
-func (t *effectiveQuotaTarget) setStatus(status *kueue.EffectiveQuotaStatus) {
-	switch o := t.obj.(type) {
-	case *kueue.ClusterQueue:
-		o.Status.EffectiveQuotas = status
-	case *kueue.Cohort:
-		o.Status.EffectiveQuotas = status
+// indexResourceQuotas indexes the quotas of the resource groups by flavor and resource.
+func indexResourceQuotas(resourceGroups []kueue.ResourceGroup) map[quotaKey]kueue.ResourceQuota {
+	quotas := make(map[quotaKey]kueue.ResourceQuota)
+	for _, rg := range resourceGroups {
+		for _, flavor := range rg.Flavors {
+			for _, quota := range flavor.Resources {
+				quotas[quotaKey{flavor: kueuealpha.ResourceFlavorReference(flavor.Name), resource: quota.Name}] = quota
+			}
+		}
 	}
+	return quotas
+}
+
+// keepCurrentQuotas returns a copy of quotas in which the given flavor and resource
+// pairs keep their current quota, including its borrowingLimit and lendingLimit.
+// It ignores the pairs that quotas does not list.
+func keepCurrentQuotas(
+	quotas *kueue.EffectiveQuotaStatus,
+	current map[quotaKey]kueue.ResourceQuota,
+	keys sets.Set[quotaKey],
+) *kueue.EffectiveQuotaStatus {
+	quotas = quotas.DeepCopy()
+	for _, rg := range quotas.ResourceGroups {
+		for _, flavor := range rg.Flavors {
+			for i := range flavor.Resources {
+				key := quotaKey{flavor: kueuealpha.ResourceFlavorReference(flavor.Name), resource: flavor.Resources[i].Name}
+				if keys.Has(key) {
+					currentQuota := current[key]
+					flavor.Resources[i] = *currentQuota.DeepCopy()
+				}
+			}
+		}
+	}
+	return quotas
 }
 
 // applyEffectiveQuotas updates status.effectiveQuotas on all target ClusterQueues and Cohorts in the subtree,
 // and returns when the earliest expirationTime among them needs renewal. With a ttl of 0 it writes no expirationTime
 // and returns the zero time.
 //
-// Updates run in two passes so a redistribution does not transiently drop total effective nominal quota below
-// usage between independent status writes (which can cause unnecessary preemptions). Pass 1 writes nominal-quota
-// increases (raising mixed targets to max(current, final) first). Pass 2 writes the remaining final targets,
-// deferring decreases for any (flavor, resource) whose pass-1 increase failed until the next reconcile.
+// The scheduler can run between two status updates. If DQO decreases a nominal quota before it writes the
+// increase that compensates for it, the total quota can drop below the usage. The scheduler then preempts more
+// workloads than necessary. So the updates run in two passes:
+//  1. Increase nominal quotas. If a target also decreases a nominal quota that another target increases, the
+//     target keeps the current quota of that flavor and resource for now.
+//  2. Decrease nominal quotas, and update the targets that only renew expirationTime.
+//
+// Between the passes, and until a failed update succeeds in a later reconcile, the total quota can be above the
+// distributed capacity. A decrease waits for a later reconcile while an increase of the same flavor and resource
+// fails.
+//
+// The order does not help in two cases. effectiveQuotas cannot keep the quota of a flavor or resource that
+// spec.resourceGroups no longer lists, so a target that also increases a nominal quota loses that quota in the
+// first pass. And an expired effective quota is used again only after the ClusterQueue or Cohort controller
+// observes the new expirationTime, which can happen in any order.
 func (r *Reconciler) applyEffectiveQuotas(
 	ctx context.Context,
 	orchestratorName string,
@@ -340,186 +407,106 @@ func (r *Reconciler) applyEffectiveQuotas(
 	targetCohorts []kueue.Cohort,
 	allocatedQuantities map[quotaKey]map[string]resource.Quantity,
 ) (time.Time, error) {
-	targets := make([]effectiveQuotaTarget, 0, len(targetClusterQueues)+len(targetCohorts))
-	addTarget := func(obj client.Object, kind kueuealpha.SubtreeRootRefKind, specGroups, currentGroups []kueue.ResourceGroup) {
-		final := buildEffectiveQuotas(
-			orchestratorName,
-			kind,
-			specGroups,
-			allocatedQuantities,
-			getParticipantID(kind, obj.GetName()),
-		)
-		raised, increasedKeys, decreasedKeys := planQuotaTransition(kind, specGroups, currentGroups, final)
-		targets = append(targets, effectiveQuotaTarget{
-			obj:           obj,
-			kind:          kind,
-			final:         final,
-			raised:        raised,
-			increasedKeys: increasedKeys,
-			decreasedKeys: decreasedKeys,
-		})
-	}
+	updates := make([]effectiveQuotasUpdate, 0, len(targetClusterQueues)+len(targetCohorts))
 	for i := range targetClusterQueues {
-		cq := &targetClusterQueues[i]
-		addTarget(cq, kueuealpha.ClusterQueueSubtreeRootRefKind, cq.Spec.ResourceGroups, resourcegroups.EffectiveResourceGroups(cq))
+		clusterQueue := &targetClusterQueues[i]
+		updates = append(updates, planEffectiveQuotasUpdate(
+			clusterQueue,
+			kueuealpha.ClusterQueueSubtreeRootRefKind,
+			&clusterQueue.Status.EffectiveQuotas,
+			resourcegroups.EffectiveResourceGroups(clusterQueue),
+			buildEffectiveQuotas(
+				orchestratorName,
+				kueuealpha.ClusterQueueSubtreeRootRefKind,
+				clusterQueue.Spec.ResourceGroups,
+				allocatedQuantities,
+				getParticipantID(kueuealpha.ClusterQueueSubtreeRootRefKind, clusterQueue.Name),
+			),
+		))
 	}
 	for i := range targetCohorts {
 		cohort := &targetCohorts[i]
-		addTarget(cohort, kueuealpha.CohortSubtreeRootRefKind, cohort.Spec.ResourceGroups, resourcegroups.EffectiveCohortResourceGroups(cohort))
+		updates = append(updates, planEffectiveQuotasUpdate(
+			cohort,
+			kueuealpha.CohortSubtreeRootRefKind,
+			&cohort.Status.EffectiveQuotas,
+			resourcegroups.EffectiveCohortResourceGroups(cohort),
+			buildEffectiveQuotas(
+				orchestratorName,
+				kueuealpha.CohortSubtreeRootRefKind,
+				cohort.Spec.ResourceGroups,
+				allocatedQuantities,
+				getParticipantID(kueuealpha.CohortSubtreeRootRefKind, cohort.Name),
+			),
+		))
 	}
 
 	var errs []error
-	// The clock is read per target, so a long pass does not write an
+	var earliest time.Time
+	// The clock is read per update, so a long pass does not write an
 	// expirationTime that has already passed.
-	writeTarget := func(t *effectiveQuotaTarget, desired *kueue.EffectiveQuotaStatus) bool {
-		prev := t.status()
+	update := func(target *effectiveQuotasUpdate, effectiveQuotas *kueue.EffectiveQuotaStatus) bool {
 		if ttl > 0 {
-			desired.ExpirationTime = nextExpirationTime(prev, desired, ttl, r.clock.Now())
-			t.expiration = desired.ExpirationTime.Time
+			effectiveQuotas.ExpirationTime = nextExpirationTime(*target.status, effectiveQuotas, ttl, r.clock.Now())
+			// Only the final quotas count. A target that keeps a current quota in
+			// the first pass gets a later expirationTime in the second pass.
+			if effectiveQuotas == target.final && (earliest.IsZero() || effectiveQuotas.ExpirationTime.Time.Before(earliest)) {
+				earliest = effectiveQuotas.ExpirationTime.Time
+			}
 		}
-		if equality.Semantic.DeepEqual(prev, desired) {
+		if equality.Semantic.DeepEqual(*target.status, effectiveQuotas) {
 			return true
 		}
-		t.setStatus(desired)
-		if err := r.client.Status().Update(ctx, t.obj); err != nil {
-			t.setStatus(prev)
-			errs = append(errs, fmt.Errorf("updating %s %q effectiveQuotas: %w", t.kind, t.obj.GetName(), err))
+		*target.status = effectiveQuotas
+		if err := r.client.Status().Update(ctx, target.obj); err != nil {
+			errs = append(errs, fmt.Errorf("updating %s %q effectiveQuotas: %w", target.kind, target.obj.GetName(), err))
 			return false
 		}
 		return true
 	}
 
-	var failedIncreaseKeys sets.Set[quotaKey]
-	// Pass 1: apply increases (or max(current, final) for targets with both increases and decreases).
-	for i := range targets {
-		t := &targets[i]
-		if t.raised == nil {
+	// increasedKeys holds the flavor and resource pairs whose nominal quota a target increases.
+	increasedKeys := sets.New[quotaKey]()
+	for i := range updates {
+		increasedKeys.Insert(updates[i].increased...)
+	}
+
+	// Pass 1: increase nominal quotas.
+	failedIncreaseKeys := sets.New[quotaKey]()
+	var secondPass []*effectiveQuotasUpdate
+	for i := range updates {
+		target := &updates[i]
+		if len(target.increased) == 0 {
+			secondPass = append(secondPass, target)
 			continue
 		}
-		if !writeTarget(t, t.raised) {
-			t.pass1Failed = true
-			if failedIncreaseKeys == nil {
-				failedIncreaseKeys = sets.New[quotaKey]()
-			}
-			failedIncreaseKeys.Insert(t.increasedKeys...)
+		effectiveQuotas := target.final
+		// A decrease has to wait for the second pass only if another target
+		// compensates for it with an increase.
+		if keep := increasedKeys.Intersection(sets.New(target.decreased...)); keep.Len() > 0 {
+			effectiveQuotas = keepCurrentQuotas(target.final, target.current, keep)
+		}
+		if !update(target, effectiveQuotas) {
+			failedIncreaseKeys.Insert(target.increased...)
+			continue
+		}
+		if effectiveQuotas != target.final {
+			secondPass = append(secondPass, target)
 		}
 	}
 
-	// Pass 2: apply remaining decreases and unchanged updates.
-	for i := range targets {
-		t := &targets[i]
-		if t.pass1Failed || t.raised == t.final {
+	// Pass 2: decrease nominal quotas, and renew expirationTime of the unchanged targets.
+	for _, target := range secondPass {
+		if slices.ContainsFunc(target.decreased, failedIncreaseKeys.Has) {
 			continue
 		}
-		if len(failedIncreaseKeys) > 0 && slices.ContainsFunc(t.decreasedKeys, failedIncreaseKeys.Has) {
-			continue
-		}
-		writeTarget(t, t.final)
+		update(target, target.final)
 	}
 
-	if len(errs) > 0 {
+	if len(errs) > 0 || earliest.IsZero() {
 		return time.Time{}, errors.Join(errs...)
 	}
-	var earliest time.Time
-	for i := range targets {
-		if exp := targets[i].expiration; !exp.IsZero() && (earliest.IsZero() || exp.Before(earliest)) {
-			earliest = exp
-		}
-	}
-	if earliest.IsZero() {
-		return time.Time{}, nil
-	}
 	return earliest.Add(-ttl / 2), nil
-}
-
-func indexNominalQuotas(rgs []kueue.ResourceGroup) map[quotaKey]resource.Quantity {
-	if len(rgs) == 0 {
-		return nil
-	}
-	quotas := make(map[quotaKey]resource.Quantity)
-	for _, rg := range rgs {
-		for _, f := range rg.Flavors {
-			for _, r := range f.Resources {
-				quotas[quotaKey{flavor: kueuealpha.ResourceFlavorReference(f.Name), resource: r.Name}] = r.NominalQuota
-			}
-		}
-	}
-	return quotas
-}
-
-func planQuotaTransition(
-	kind kueuealpha.SubtreeRootRefKind,
-	specGroups []kueue.ResourceGroup,
-	currentGroups []kueue.ResourceGroup,
-	final *kueue.EffectiveQuotaStatus,
-) (*kueue.EffectiveQuotaStatus, []quotaKey, []quotaKey) {
-	oldQuotas := indexNominalQuotas(currentGroups)
-	var seenNew sets.Set[quotaKey]
-	if len(oldQuotas) > 0 {
-		seenNew = sets.New[quotaKey]()
-	}
-
-	var increasedKeys, decreasedKeys []quotaKey
-	var keptOld map[quotaKey]resource.Quantity
-	for _, rg := range final.ResourceGroups {
-		for _, f := range rg.Flavors {
-			for _, r := range f.Resources {
-				key := quotaKey{flavor: kueuealpha.ResourceFlavorReference(f.Name), resource: r.Name}
-				if seenNew != nil {
-					seenNew.Insert(key)
-				}
-				oldQty := oldQuotas[key]
-				switch cmp := r.NominalQuota.Cmp(oldQty); {
-				case cmp > 0:
-					increasedKeys = append(increasedKeys, key)
-				case cmp < 0:
-					decreasedKeys = append(decreasedKeys, key)
-					if keptOld == nil {
-						keptOld = make(map[quotaKey]resource.Quantity)
-					}
-					keptOld[key] = oldQty
-				}
-			}
-		}
-	}
-	for key, oldQty := range oldQuotas {
-		if !seenNew.Has(key) && oldQty.Sign() > 0 {
-			decreasedKeys = append(decreasedKeys, key)
-		}
-	}
-
-	if len(increasedKeys) == 0 {
-		return nil, nil, decreasedKeys
-	}
-	if len(keptOld) == 0 {
-		return final, increasedKeys, decreasedKeys
-	}
-
-	raised := final.DeepCopy()
-	for i, rg := range raised.ResourceGroups {
-		for j, f := range rg.Flavors {
-			for k, r := range f.Resources {
-				key := quotaKey{flavor: kueuealpha.ResourceFlavorReference(f.Name), resource: r.Name}
-				if oldQty, ok := keptOld[key]; ok {
-					raised.ResourceGroups[i].Flavors[j].Resources[k].NominalQuota = oldQty.DeepCopy()
-					if kind == kueuealpha.ClusterQueueSubtreeRootRefKind {
-						raised.ResourceGroups[i].Flavors[j].Resources[k].LendingLimit = capLendingLimit(specGroups[i].Flavors[j].Resources[k].LendingLimit, oldQty)
-					}
-				}
-			}
-		}
-	}
-	return raised, increasedKeys, decreasedKeys
-}
-
-func capLendingLimit(limit *resource.Quantity, nominal resource.Quantity) *resource.Quantity {
-	if limit == nil {
-		return nil
-	}
-	if limit.Cmp(nominal) > 0 {
-		return new(nominal.DeepCopy())
-	}
-	return new(limit.DeepCopy())
 }
 
 // nextExpirationTime keeps the current expirationTime while the quota is unchanged and
@@ -701,8 +688,10 @@ func buildEffectiveQuotas(
 				if participantAllocations, found := allocatedQuantities[key]; found {
 					if allocated, ok := participantAllocations[participantID]; ok {
 						effectiveResourceGroups[i].Flavors[j].Resources[k].NominalQuota = allocated
-						if kind == kueuealpha.ClusterQueueSubtreeRootRefKind {
-							effectiveResourceGroups[i].Flavors[j].Resources[k].LendingLimit = capLendingLimit(resourceQuota.LendingLimit, allocated)
+						if kind == kueuealpha.ClusterQueueSubtreeRootRefKind && resourceQuota.LendingLimit != nil {
+							if resourceQuota.LendingLimit.Cmp(allocated) > 0 {
+								effectiveResourceGroups[i].Flavors[j].Resources[k].LendingLimit = new(allocated.DeepCopy())
+							}
 						}
 					}
 				}
