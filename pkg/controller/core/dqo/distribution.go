@@ -66,7 +66,7 @@ func (r *Reconciler) reconcileDistribution(ctx context.Context, orchestrator *ku
 		return time.Time{}, nil
 	}
 
-	targetClusterQueues, targetCohorts, err := r.resolveSubtree(ctx, rootRef)
+	tree, err := r.resolveSubtree(ctx, rootRef, sets.New(orchestrator.Spec.CapacityDistribution.ExcludedSubtreeRootQuotaRefs...))
 	if err != nil {
 		if apierrors.IsNotFound(err) {
 			r.setDistributionCondition(orchestrator, metav1.ConditionFalse, kueuealpha.DynamicQuotaOrchestratorReasonMisconfigured, fmt.Sprintf("%s %q not found", rootRef.Kind, rootRef.Name))
@@ -75,7 +75,8 @@ func (r *Reconciler) reconcileDistribution(ctx context.Context, orchestrator *ku
 		return time.Time{}, err
 	}
 
-	conflictMsg, err = r.findOwnershipConflict(ctx, orchestrator, targetClusterQueues, targetCohorts, otherOrchestrators)
+	// The excluded ClusterQueues and Cohorts are not checked, because the orchestrator does not write to them.
+	conflictMsg, err = r.findOwnershipConflict(ctx, orchestrator, tree.clusterQueues, tree.cohorts, otherOrchestrators)
 	if err != nil {
 		return time.Time{}, err
 	}
@@ -84,8 +85,8 @@ func (r *Reconciler) reconcileDistribution(ctx context.Context, orchestrator *ku
 		return time.Time{}, nil
 	}
 
-	allocatedQuantities := calculateAllocations(effectiveCapacity, targetCohorts, targetClusterQueues)
-	renewAt, err := r.applyEffectiveQuotas(ctx, orchestrator.Name, utildqo.EffectiveQuotasTTL(orchestrator), targetClusterQueues, targetCohorts, allocatedQuantities)
+	allocatedQuantities := calculateAllocations(effectiveCapacity, tree)
+	renewAt, err := r.applyEffectiveQuotas(ctx, orchestrator.Name, utildqo.EffectiveQuotasTTL(orchestrator), tree, allocatedQuantities)
 	if err != nil {
 		// Earlier participants may already have received new quotas.
 		r.setDistributionCondition(orchestrator, metav1.ConditionUnknown,
@@ -185,7 +186,7 @@ func (r *Reconciler) checkManagedConflict(
 		return "", nil
 	}
 	ref := quotas.OrchestratorRef
-	if ref.Kind != dynamicQuotaOrchestratorKind || (ref.APIGroup != "" && ref.APIGroup != kueuealpha.SchemeGroupVersion.Group) {
+	if !isDynamicQuotaOrchestratorRef(ref) {
 		return fmt.Sprintf("%s %q already managed by %s/%s", kind, name, ref.Kind, ref.Name), nil
 	}
 	if ref.Name == orchestrator.Name {
@@ -266,23 +267,39 @@ func isDistributedFalse(orchestrator *kueuealpha.DynamicQuotaOrchestrator) bool 
 	return apimeta.IsStatusConditionFalse(orchestrator.Status.Conditions, kueuealpha.DynamicQuotaOrchestratorDistributed)
 }
 
+// isDynamicQuotaOrchestratorRef reports whether ref points to a DynamicQuotaOrchestrator.
+func isDynamicQuotaOrchestratorRef(ref kueue.EffectiveQuotaStatusOrchestratorRef) bool {
+	return ref.Kind == dynamicQuotaOrchestratorKind && (ref.APIGroup == "" || ref.APIGroup == kueuealpha.SchemeGroupVersion.Group)
+}
+
+// ownsEffectiveQuotas reports whether the DynamicQuotaOrchestrator with the given name wrote the effective quotas.
+func ownsEffectiveQuotas(orchestratorName string, quotas *kueue.EffectiveQuotaStatus) bool {
+	return quotas != nil && isDynamicQuotaOrchestratorRef(quotas.OrchestratorRef) && quotas.OrchestratorRef.Name == orchestratorName
+}
+
 // calculateAllocations distributes total capacity across all flavors and resources to participant nodes in the subtree.
 // A flavor present in the effective capacity is fully orchestrated: every (flavor, resource) pair declared
 // in the subtree that is missing from its resources is distributed as zero instead of falling back to
 // spec.resourceGroups.
+// The excluded ClusterQueues and Cohorts are not participants. They keep the nominal quotas of
+// spec.resourceGroups, so the participants share only the capacity that is left.
 func calculateAllocations(
 	effectiveCapacity *kueuealpha.EffectiveCapacity,
-	cohorts []kueue.Cohort,
-	clusterQueues []kueue.ClusterQueue,
+	tree *subtree,
 ) map[quotaKey]map[string]resource.Quantity {
-	participantsByKey := indexParticipantsByQuotaKey(cohorts, clusterQueues)
+	participantsByKey := indexParticipantsByQuotaKey(tree.cohorts, tree.clusterQueues)
+	excludedQuotas := sumSpecNominalQuotas(indexParticipantsByQuotaKey(tree.excludedCohorts, tree.excludedClusterQueues))
 	allocatedQuantities := make(map[quotaKey]map[string]resource.Quantity)
 	orchestratedFlavors := sets.New[kueuealpha.ResourceFlavorReference]()
 	for _, flavor := range effectiveCapacity.Flavors {
 		orchestratedFlavors.Insert(flavor.Name)
 		for resourceName, totalCapacity := range flavor.Resources {
 			key := quotaKey{flavor: flavor.Name, resource: resourceName}
-			allocatedQuantities[key] = distributeCapacityProportionally(resourceName, totalCapacity, participantsByKey[key])
+			capacity := totalCapacity
+			if excludedQuota, found := excludedQuotas[key]; found {
+				capacity = capacityWithoutExcludedQuota(totalCapacity, excludedQuota)
+			}
+			allocatedQuantities[key] = distributeCapacityProportionally(resourceName, capacity, participantsByKey[key])
 		}
 	}
 	for key, participants := range participantsByKey {
@@ -294,18 +311,55 @@ func calculateAllocations(
 	return allocatedQuantities
 }
 
+// sumSpecNominalQuotas returns the sum of the spec.resourceGroups nominal quotas of the participants, by flavor and resource.
+func sumSpecNominalQuotas(participantsByKey map[quotaKey][]quotaParticipant) map[quotaKey]resource.Quantity {
+	sums := make(map[quotaKey]resource.Quantity, len(participantsByKey))
+	for key, participants := range participantsByKey {
+		var sum resource.Quantity
+		for _, participant := range participants {
+			sum.Add(participant.specNominalQuota)
+		}
+		sums[key] = sum
+	}
+	return sums
+}
+
+// capacityWithoutExcludedQuota returns the capacity that is left for the participants after the excluded
+// ClusterQueues and Cohorts keep their nominal quota. It is zero when the excluded quota is not below the capacity.
+func capacityWithoutExcludedQuota(capacity, excludedQuota resource.Quantity) resource.Quantity {
+	if excludedQuota.Cmp(capacity) >= 0 {
+		return *resource.NewQuantity(0, capacity.Format)
+	}
+	left := capacity.DeepCopy()
+	left.Sub(excludedQuota)
+	return left
+}
+
 // effectiveQuotasUpdate is the planned update of status.effectiveQuotas of one
 // ClusterQueue or Cohort.
 type effectiveQuotasUpdate struct {
 	obj  client.Object
 	kind kueuealpha.SubtreeRootRefKind
-	// final is the distributed effective quotas.
+	// final is the distributed effective quotas. For an excluded ClusterQueue or
+	// Cohort, it holds the quotas of spec.resourceGroups, which the scheduler uses
+	// after the removal of status.effectiveQuotas.
 	final *kueue.EffectiveQuotaStatus
+	// remove is true for an excluded ClusterQueue or Cohort. The update then ends
+	// with the removal of status.effectiveQuotas instead of writing final.
+	remove bool
 	// current holds the quotas that the scheduler uses now, by flavor and resource.
 	current map[quotaKey]kueue.ResourceQuota
 	// increased and decreased list the flavor and resource pairs whose nominal
 	// quota is higher or lower in final than in current.
 	increased, decreased []quotaKey
+}
+
+// finalStatus returns the status.effectiveQuotas that the update ends with.
+func (u *effectiveQuotasUpdate) finalStatus() *kueue.EffectiveQuotaStatus {
+	if u.remove {
+		return nil
+	}
+	return u.final
 }
 
 func (u *effectiveQuotasUpdate) effectiveQuotas() *kueue.EffectiveQuotaStatus {
@@ -330,21 +384,25 @@ func (u *effectiveQuotasUpdate) setEffectiveQuotas(quotas *kueue.EffectiveQuotaS
 
 // planEffectiveQuotasUpdates builds the planned status updates for all target
 // ClusterQueues and Cohorts, and returns the flavor and resource pairs whose
-// nominal quota at least one target increases.
+// nominal quota at least one update increases. For an excluded ClusterQueue or
+// Cohort that has effective quotas from this DynamicQuotaOrchestrator, it plans
+// the removal of status.effectiveQuotas.
 func planEffectiveQuotasUpdates(
 	orchestratorName string,
-	targetClusterQueues []kueue.ClusterQueue,
-	targetCohorts []kueue.Cohort,
+	tree *subtree,
 	allocatedQuantities map[quotaKey]map[string]resource.Quantity,
 ) ([]effectiveQuotasUpdate, sets.Set[quotaKey]) {
-	updates := make([]effectiveQuotasUpdate, 0, len(targetClusterQueues)+len(targetCohorts))
+	updates := make([]effectiveQuotasUpdate, 0, len(tree.clusterQueues)+len(tree.cohorts))
 	increasedKeys := sets.New[quotaKey]()
 	add := func(
 		obj client.Object,
 		kind kueuealpha.SubtreeRootRefKind,
 		specResourceGroups []kueue.ResourceGroup,
 		currentResourceGroups []kueue.ResourceGroup,
+		remove bool,
 	) {
+		// An excluded ClusterQueue or Cohort has no allocated quantities, so final
+		// holds the quotas of spec.resourceGroups.
 		final := buildEffectiveQuotas(
 			orchestratorName,
 			kind,
@@ -353,16 +411,29 @@ func planEffectiveQuotasUpdates(
 			getParticipantID(kind, obj.GetName()),
 		)
 		update := planEffectiveQuotasUpdate(obj, kind, currentResourceGroups, final)
+		update.remove = remove
 		increasedKeys.Insert(update.increased...)
 		updates = append(updates, update)
 	}
-	for i := range targetClusterQueues {
-		clusterQueue := &targetClusterQueues[i]
-		add(clusterQueue, kueuealpha.ClusterQueueSubtreeRootRefKind, clusterQueue.Spec.ResourceGroups, resourcegroups.EffectiveResourceGroups(clusterQueue))
+	for i := range tree.clusterQueues {
+		clusterQueue := &tree.clusterQueues[i]
+		add(clusterQueue, kueuealpha.ClusterQueueSubtreeRootRefKind, clusterQueue.Spec.ResourceGroups, resourcegroups.EffectiveResourceGroups(clusterQueue), false)
 	}
-	for i := range targetCohorts {
-		cohort := &targetCohorts[i]
-		add(cohort, kueuealpha.CohortSubtreeRootRefKind, cohort.Spec.ResourceGroups, resourcegroups.EffectiveCohortResourceGroups(cohort))
+	for i := range tree.cohorts {
+		cohort := &tree.cohorts[i]
+		add(cohort, kueuealpha.CohortSubtreeRootRefKind, cohort.Spec.ResourceGroups, resourcegroups.EffectiveCohortResourceGroups(cohort), false)
+	}
+	for i := range tree.excludedClusterQueues {
+		clusterQueue := &tree.excludedClusterQueues[i]
+		if ownsEffectiveQuotas(orchestratorName, clusterQueue.Status.EffectiveQuotas) {
+			add(clusterQueue, kueuealpha.ClusterQueueSubtreeRootRefKind, clusterQueue.Spec.ResourceGroups, resourcegroups.EffectiveResourceGroups(clusterQueue), true)
+		}
+	}
+	for i := range tree.excludedCohorts {
+		cohort := &tree.excludedCohorts[i]
+		if ownsEffectiveQuotas(orchestratorName, cohort.Status.EffectiveQuotas) {
+			add(cohort, kueuealpha.CohortSubtreeRootRefKind, cohort.Spec.ResourceGroups, resourcegroups.EffectiveCohortResourceGroups(cohort), true)
+		}
 	}
 	return updates, increasedKeys
 }
@@ -468,15 +539,18 @@ func keepCurrentQuotas(
 // observes the new expirationTime, which can happen in any order. And the scheduler cache gets ClusterQueue
 // and Cohort updates from two separate watches, so it can apply the decrease of one kind before the increase
 // of the other kind.
+//
+// For an excluded ClusterQueue or Cohort that has effective quotas from this DynamicQuotaOrchestrator, the
+// update ends with the removal of status.effectiveQuotas. The quotas then change to the ones of
+// spec.resourceGroups, so the removal follows the same two passes.
 func (r *Reconciler) applyEffectiveQuotas(
 	ctx context.Context,
 	orchestratorName string,
 	ttl time.Duration,
-	targetClusterQueues []kueue.ClusterQueue,
-	targetCohorts []kueue.Cohort,
+	tree *subtree,
 	allocatedQuantities map[quotaKey]map[string]resource.Quantity,
 ) (time.Time, error) {
-	updates, increasedKeys := planEffectiveQuotasUpdates(orchestratorName, targetClusterQueues, targetCohorts, allocatedQuantities)
+	updates, increasedKeys := planEffectiveQuotasUpdates(orchestratorName, tree, allocatedQuantities)
 
 	var errs []error
 	var earliest time.Time
@@ -484,7 +558,8 @@ func (r *Reconciler) applyEffectiveQuotas(
 	// expirationTime that has already passed.
 	update := func(target *effectiveQuotasUpdate, effectiveQuotas *kueue.EffectiveQuotaStatus, isFinal bool) bool {
 		old := target.effectiveQuotas()
-		if ttl > 0 {
+		// The removal of status.effectiveQuotas writes no expirationTime.
+		if ttl > 0 && effectiveQuotas != nil {
 			effectiveQuotas.ExpirationTime = nextExpirationTime(old, effectiveQuotas, ttl, r.clock.Now())
 			// Only the final quotas count. A target that keeps a current quota in
 			// the first pass gets a later expirationTime in the second pass.
@@ -512,11 +587,13 @@ func (r *Reconciler) applyEffectiveQuotas(
 			secondPass = append(secondPass, target)
 			continue
 		}
-		effectiveQuotas, deferred := target.final, false
+		effectiveQuotas, deferred := target.finalStatus(), false
 		// A decrease has to wait for the second pass only if another target
 		// compensates for it with an increase.
 		if slices.ContainsFunc(target.decreased, increasedKeys.Has) {
-			effectiveQuotas, deferred = keepCurrentQuotas(target.final, target.current, increasedKeys)
+			if kept, ok := keepCurrentQuotas(target.final, target.current, increasedKeys); ok {
+				effectiveQuotas, deferred = kept, true
+			}
 		}
 		if !update(target, effectiveQuotas, !deferred) {
 			failedIncreaseKeys.Insert(target.increased...)
@@ -532,7 +609,7 @@ func (r *Reconciler) applyEffectiveQuotas(
 		if slices.ContainsFunc(target.decreased, failedIncreaseKeys.Has) {
 			continue
 		}
-		update(target, target.final, true)
+		update(target, target.finalStatus(), true)
 	}
 
 	if len(errs) > 0 || earliest.IsZero() {
@@ -741,63 +818,92 @@ func buildEffectiveQuotas(
 	}
 }
 
+// subtree holds the ClusterQueues and Cohorts in the subtree of a DynamicQuotaOrchestrator.
+type subtree struct {
+	// clusterQueues and cohorts get effective quotas.
+	clusterQueues []kueue.ClusterQueue
+	cohorts       []kueue.Cohort
+	// excludedClusterQueues and excludedCohorts keep the quotas of spec.resourceGroups.
+	excludedClusterQueues []kueue.ClusterQueue
+	excludedCohorts       []kueue.Cohort
+}
+
 // resolveSubtree traverses the quota hierarchy downwards from the specified root reference to find all member ClusterQueues and Cohorts.
+// A ClusterQueue or Cohort is excluded if excludedRefs lists it, or lists a Cohort above it in the subtree.
+// The root is never excluded.
 func (r *Reconciler) resolveSubtree(
 	ctx context.Context,
 	rootRef kueuealpha.CapacityDistributionSubtreeRootRef,
-) ([]kueue.ClusterQueue, []kueue.Cohort, error) {
+	excludedRefs sets.Set[kueuealpha.CapacityDistributionSubtreeRootRef],
+) (*subtree, error) {
 	if rootRef.Kind == kueuealpha.ClusterQueueSubtreeRootRefKind {
 		var clusterQueue kueue.ClusterQueue
 		if err := r.client.Get(ctx, types.NamespacedName{Name: rootRef.Name}, &clusterQueue); err != nil {
-			return nil, nil, err
+			return nil, err
 		}
-		return []kueue.ClusterQueue{clusterQueue}, nil, nil
+		return &subtree{clusterQueues: []kueue.ClusterQueue{clusterQueue}}, nil
 	}
 
 	if rootRef.Kind == kueuealpha.CohortSubtreeRootRefKind {
 		var rootCohort kueue.Cohort
 		if err := r.client.Get(ctx, types.NamespacedName{Name: rootRef.Name}, &rootCohort); err != nil {
-			return nil, nil, err
+			return nil, err
 		}
 
-		targetCohorts := []kueue.Cohort{rootCohort}
-		var targetClusterQueues []kueue.ClusterQueue
+		tree := &subtree{cohorts: []kueue.Cohort{rootCohort}}
 		cohortQueue := []string{rootCohort.Name}
 		visitedCohorts := sets.New(rootCohort.Name)
+		excludedCohortNames := sets.New[string]()
 
 		for len(cohortQueue) > 0 {
 			currentCohortName := cohortQueue[0]
 			cohortQueue = cohortQueue[1:]
+			// An excluded Cohort excludes everything below it.
+			currentExcluded := excludedCohortNames.Has(currentCohortName)
 
 			// Find direct ClusterQueues under this cohort using indexer
 			var cqList kueue.ClusterQueueList
 			if err := r.client.List(ctx, &cqList, client.MatchingFields{
 				indexer.ClusterQueueCohortKey: currentCohortName,
 			}); err != nil {
-				return nil, nil, err
+				return nil, err
 			}
-			targetClusterQueues = append(targetClusterQueues, cqList.Items...)
+			for _, clusterQueue := range cqList.Items {
+				ref := kueuealpha.CapacityDistributionSubtreeRootRef{Kind: kueuealpha.ClusterQueueSubtreeRootRefKind, Name: clusterQueue.Name}
+				if currentExcluded || excludedRefs.Has(ref) {
+					tree.excludedClusterQueues = append(tree.excludedClusterQueues, clusterQueue)
+				} else {
+					tree.clusterQueues = append(tree.clusterQueues, clusterQueue)
+				}
+			}
 
 			// Find direct child Cohorts under this cohort using indexer
 			var childCohortList kueue.CohortList
 			if err := r.client.List(ctx, &childCohortList, client.MatchingFields{
 				indexer.CohortParentKey: currentCohortName,
 			}); err != nil {
-				return nil, nil, err
+				return nil, err
 			}
 			for _, child := range childCohortList.Items {
-				if !visitedCohorts.Has(child.Name) {
-					visitedCohorts.Insert(child.Name)
-					targetCohorts = append(targetCohorts, child)
-					cohortQueue = append(cohortQueue, child.Name)
+				if visitedCohorts.Has(child.Name) {
+					continue
+				}
+				visitedCohorts.Insert(child.Name)
+				cohortQueue = append(cohortQueue, child.Name)
+				ref := kueuealpha.CapacityDistributionSubtreeRootRef{Kind: kueuealpha.CohortSubtreeRootRefKind, Name: child.Name}
+				if currentExcluded || excludedRefs.Has(ref) {
+					excludedCohortNames.Insert(child.Name)
+					tree.excludedCohorts = append(tree.excludedCohorts, child)
+				} else {
+					tree.cohorts = append(tree.cohorts, child)
 				}
 			}
 		}
 
-		return targetClusterQueues, targetCohorts, nil
+		return tree, nil
 	}
 
-	return nil, nil, fmt.Errorf("unsupported subtree root kind %q", rootRef.Kind)
+	return nil, fmt.Errorf("unsupported subtree root kind %q", rootRef.Kind)
 }
 
 type ancestryResult int

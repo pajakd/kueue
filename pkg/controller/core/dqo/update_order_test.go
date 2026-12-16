@@ -109,6 +109,7 @@ func TestDynamicQuotaOrchestratorEffectiveQuotaUpdateOrder(t *testing.T) {
 	}
 
 	cases := map[string]struct {
+		dqo           *kueuealpha.DynamicQuotaOrchestrator
 		cohorts       []*kueue.Cohort
 		clusterQueues []*kueue.ClusterQueue
 		// statusUpdateErrs maps an object name to the error returned when updating its status.
@@ -119,6 +120,7 @@ func TestDynamicQuotaOrchestratorEffectiveQuotaUpdateOrder(t *testing.T) {
 		wantStatusUpdates []statusUpdate
 	}{
 		"unchanged quotas are not updated": {
+			dqo:     dqo.Clone().Obj(),
 			cohorts: []*kueue.Cohort{root.Clone().Obj()},
 			clusterQueues: []*kueue.ClusterQueue{
 				oneShare.Clone().Name("cq-a").EffectiveQuotaStatus(cpu25.Clone().Obj()).Obj(),
@@ -126,6 +128,7 @@ func TestDynamicQuotaOrchestratorEffectiveQuotaUpdateOrder(t *testing.T) {
 			},
 		},
 		"a ClusterQueue that gains quota is updated before the ClusterQueue that gives it up": {
+			dqo:     dqo.Clone().Obj(),
 			cohorts: []*kueue.Cohort{root.Clone().Obj()},
 			clusterQueues: []*kueue.ClusterQueue{
 				oneShare.Clone().Name("cq-a").EffectiveQuotaStatus(cpu75.Clone().Obj()).Obj(),
@@ -137,6 +140,7 @@ func TestDynamicQuotaOrchestratorEffectiveQuotaUpdateOrder(t *testing.T) {
 			},
 		},
 		"a Cohort that gains quota is updated before the ClusterQueue that gives it up": {
+			dqo: dqo.Clone().Obj(),
 			cohorts: []*kueue.Cohort{
 				utiltestingapi.MakeCohort("root").
 					ResourceGroup(*utiltestingapi.MakeFlavorQuotas("default").Resource(corev1.ResourceCPU, "3").Obj()).
@@ -152,6 +156,7 @@ func TestDynamicQuotaOrchestratorEffectiveQuotaUpdateOrder(t *testing.T) {
 			},
 		},
 		"a ClusterQueue that exchanges quotas keeps the current quota and lendingLimit until the second pass": {
+			dqo:     dqo.Clone().Obj(),
 			cohorts: []*kueue.Cohort{root.Clone().Obj()},
 			clusterQueues: []*kueue.ClusterQueue{
 				utiltestingapi.MakeClusterQueue("cq-a").Cohort("root").
@@ -185,6 +190,7 @@ func TestDynamicQuotaOrchestratorEffectiveQuotaUpdateOrder(t *testing.T) {
 			},
 		},
 		"a decrease that no target compensates for is written together with the increase": {
+			dqo:     dqo.Clone().Obj(),
 			cohorts: []*kueue.Cohort{root.Clone().Obj()},
 			clusterQueues: []*kueue.ClusterQueue{
 				utiltestingapi.MakeClusterQueue("cq-a").Cohort("root").
@@ -208,6 +214,7 @@ func TestDynamicQuotaOrchestratorEffectiveQuotaUpdateOrder(t *testing.T) {
 			},
 		},
 		"a failed increase defers the decreases of the same flavor and resource": {
+			dqo:     dqo.Clone().Obj(),
 			cohorts: []*kueue.Cohort{root.Clone().Obj()},
 			clusterQueues: []*kueue.ClusterQueue{
 				oneShare.Clone().Name("cq-a").EffectiveQuotaStatus(cpu75.Clone().Obj()).Obj(),
@@ -225,6 +232,7 @@ func TestDynamicQuotaOrchestratorEffectiveQuotaUpdateOrder(t *testing.T) {
 			},
 		},
 		"a failed increase defers removing a resource from spec.resourceGroups": {
+			dqo:     dqo.Clone().Obj(),
 			cohorts: []*kueue.Cohort{root.Clone().Obj()},
 			clusterQueues: []*kueue.ClusterQueue{
 				utiltestingapi.MakeClusterQueue("cq-a").Cohort("root").
@@ -239,6 +247,7 @@ func TestDynamicQuotaOrchestratorEffectiveQuotaUpdateOrder(t *testing.T) {
 			},
 		},
 		"a ClusterQueue that removes a resource while gaining another drops the removed resource in the first pass": {
+			dqo:     dqo.Clone().Obj(),
 			cohorts: []*kueue.Cohort{root.Clone().Obj()},
 			clusterQueues: []*kueue.ClusterQueue{
 				oneShare.Clone().Name("cq-a").EffectiveQuotaStatus(cpu25Memory75.Clone().Obj()).Obj(),
@@ -253,6 +262,7 @@ func TestDynamicQuotaOrchestratorEffectiveQuotaUpdateOrder(t *testing.T) {
 			},
 		},
 		"a ClusterQueue whose first update fails is not updated again": {
+			dqo:     dqo.Clone().Obj(),
 			cohorts: []*kueue.Cohort{root.Clone().Obj()},
 			clusterQueues: []*kueue.ClusterQueue{
 				cpuHeavy.Clone().Name("cq-a").EffectiveQuotaStatus(cpu25Memory75.Clone().Obj()).Obj(),
@@ -266,6 +276,7 @@ func TestDynamicQuotaOrchestratorEffectiveQuotaUpdateOrder(t *testing.T) {
 			},
 		},
 		"expired effective quotas are compared through spec.resourceGroups": {
+			dqo:     dqo.Clone().Obj(),
 			cohorts: []*kueue.Cohort{root.Clone().Obj()},
 			clusterQueues: []*kueue.ClusterQueue{
 				utiltestingapi.MakeClusterQueue("cq-a").Cohort("root").
@@ -286,11 +297,103 @@ func TestDynamicQuotaOrchestratorEffectiveQuotaUpdateOrder(t *testing.T) {
 				{Kind: "ClusterQueue", Name: "cq-a", EffectiveQuotas: cpu100.Clone().Obj()},
 			},
 		},
+		"an excluded ClusterQueue that gains quota loses its effective quotas before the others give up quota": {
+			dqo:     dqo.Clone().ExcludedSubtreeRoot(kueuealpha.ClusterQueueSubtreeRootRefKind, "cq-a").Obj(),
+			cohorts: []*kueue.Cohort{root.Clone().Obj()},
+			clusterQueues: []*kueue.ClusterQueue{
+				utiltestingapi.MakeClusterQueue("cq-a").Cohort("root").
+					ResourceGroup(*utiltestingapi.MakeFlavorQuotas("default").Resource(corev1.ResourceCPU, "75").Obj()).
+					EffectiveQuotaStatus(cpu25.Clone().Obj()).
+					Obj(),
+				threeShares.Clone().Name("cq-b").EffectiveQuotaStatus(cpu75.Clone().Obj()).Obj(),
+			},
+			// cq-a goes back to the 75 CPUs of spec.resourceGroups, and cq-b gets the other 25.
+			wantStatusUpdates: []statusUpdate{
+				{Kind: "ClusterQueue", Name: "cq-a"},
+				{Kind: "ClusterQueue", Name: "cq-b", EffectiveQuotas: cpu25.Clone().Obj()},
+			},
+		},
+		"an excluded ClusterQueue that gives up quota loses its effective quotas after another excluded ClusterQueue gains quota": {
+			dqo: dqo.Clone().
+				ExcludedSubtreeRoot(kueuealpha.ClusterQueueSubtreeRootRefKind, "cq-a").
+				ExcludedSubtreeRoot(kueuealpha.ClusterQueueSubtreeRootRefKind, "cq-b").
+				Obj(),
+			cohorts: []*kueue.Cohort{root.Clone().Obj()},
+			clusterQueues: []*kueue.ClusterQueue{
+				utiltestingapi.MakeClusterQueue("cq-a").Cohort("root").
+					ResourceGroup(*utiltestingapi.MakeFlavorQuotas("default").Resource(corev1.ResourceCPU, "50").Obj()).
+					EffectiveQuotaStatus(cpu75.Clone().Obj()).
+					Obj(),
+				utiltestingapi.MakeClusterQueue("cq-b").Cohort("root").
+					ResourceGroup(*utiltestingapi.MakeFlavorQuotas("default").Resource(corev1.ResourceCPU, "50").Obj()).
+					EffectiveQuotaStatus(cpu25.Clone().Obj()).
+					Obj(),
+			},
+			wantStatusUpdates: []statusUpdate{
+				{Kind: "ClusterQueue", Name: "cq-b"},
+				{Kind: "ClusterQueue", Name: "cq-a"},
+			},
+		},
+		"an excluded ClusterQueue that exchanges quotas keeps the current quota until the second pass": {
+			dqo:     dqo.Clone().ExcludedSubtreeRoot(kueuealpha.ClusterQueueSubtreeRootRefKind, "cq-a").Obj(),
+			cohorts: []*kueue.Cohort{root.Clone().Obj()},
+			clusterQueues: []*kueue.ClusterQueue{
+				utiltestingapi.MakeClusterQueue("cq-a").Cohort("root").
+					ResourceGroup(*utiltestingapi.MakeFlavorQuotas("default").
+						Resource(corev1.ResourceCPU, "75").
+						Resource(corev1.ResourceMemory, "25").
+						Obj()).
+					EffectiveQuotaStatus(cpu25Memory75.Clone().Obj()).
+					Obj(),
+				memoryHeavy.Clone().Name("cq-b").EffectiveQuotaStatus(cpu75Memory25.Clone().Obj()).Obj(),
+			},
+			// cq-a goes back to 75 CPUs and 25 units of memory, and cq-b gets the rest.
+			wantStatusUpdates: []statusUpdate{
+				{Kind: "ClusterQueue", Name: "cq-b", EffectiveQuotas: cpu75Memory75.Clone().Obj()},
+				{Kind: "ClusterQueue", Name: "cq-a", EffectiveQuotas: cpu75Memory75.Clone().Obj()},
+				{Kind: "ClusterQueue", Name: "cq-b", EffectiveQuotas: cpu25Memory75.Clone().Obj()},
+				{Kind: "ClusterQueue", Name: "cq-a"},
+			},
+		},
+		"a failed removal of the effective quotas of an excluded ClusterQueue defers the decreases of the same flavor and resource": {
+			dqo:     dqo.Clone().ExcludedSubtreeRoot(kueuealpha.ClusterQueueSubtreeRootRefKind, "cq-a").Obj(),
+			cohorts: []*kueue.Cohort{root.Clone().Obj()},
+			clusterQueues: []*kueue.ClusterQueue{
+				utiltestingapi.MakeClusterQueue("cq-a").Cohort("root").
+					ResourceGroup(*utiltestingapi.MakeFlavorQuotas("default").Resource(corev1.ResourceCPU, "75").Obj()).
+					EffectiveQuotaStatus(cpu25.Clone().Obj()).
+					Obj(),
+				threeShares.Clone().Name("cq-b").EffectiveQuotaStatus(cpu75.Clone().Obj()).Obj(),
+			},
+			statusUpdateErrs: map[string]error{"cq-a": errInjectedStatusUpdate},
+			wantErr:          errInjectedStatusUpdate,
+			wantStatusUpdates: []statusUpdate{
+				{Kind: "ClusterQueue", Name: "cq-a"},
+			},
+		},
+		"an excluded ClusterQueue that no longer lists a resource loses its effective quotas in the first pass": {
+			dqo:     dqo.Clone().ExcludedSubtreeRoot(kueuealpha.ClusterQueueSubtreeRootRefKind, "cq-a").Obj(),
+			cohorts: []*kueue.Cohort{root.Clone().Obj()},
+			clusterQueues: []*kueue.ClusterQueue{
+				utiltestingapi.MakeClusterQueue("cq-a").Cohort("root").
+					ResourceGroup(*utiltestingapi.MakeFlavorQuotas("default").Resource(corev1.ResourceCPU, "75").Obj()).
+					EffectiveQuotaStatus(cpu25Memory75.Clone().Obj()).
+					Obj(),
+				utiltestingapi.MakeClusterQueue("cq-b").Cohort("root").
+					ResourceGroup(*utiltestingapi.MakeFlavorQuotas("default").Resource(corev1.ResourceMemory, "1").Obj()).
+					EffectiveQuotaStatus(cpu75Memory25.Clone().Obj()).
+					Obj(),
+			},
+			wantStatusUpdates: []statusUpdate{
+				{Kind: "ClusterQueue", Name: "cq-b", EffectiveQuotas: memory100.Clone().Obj()},
+				{Kind: "ClusterQueue", Name: "cq-a"},
+			},
+		},
 	}
 
 	for name, tc := range cases {
 		t.Run(name, func(t *testing.T) {
-			objs := []client.Object{dqo.Clone().Obj(), provider}
+			objs := []client.Object{tc.dqo, provider}
 			for _, cohort := range tc.cohorts {
 				objs = append(objs, cohort)
 			}
@@ -319,7 +422,7 @@ func TestDynamicQuotaOrchestratorEffectiveQuotaUpdateOrder(t *testing.T) {
 			r := NewReconciler(cl)
 			ctx, _ := utiltesting.ContextWithLog(t)
 
-			_, err := r.Reconcile(ctx, reconcile.Request{Name: dqo.Name})
+			_, err := r.Reconcile(ctx, reconcile.Request{Name: tc.dqo.Name})
 			if diff := cmp.Diff(tc.wantErr, err, cmpopts.EquateErrors()); diff != "" {
 				t.Errorf("Unexpected reconcile error (-want,+got):\n%s", diff)
 			}
