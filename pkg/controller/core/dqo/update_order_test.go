@@ -37,6 +37,10 @@ import (
 	utiltestingapi "sigs.k8s.io/kueue/pkg/util/testing/v1beta2"
 )
 
+func singleFlavorEffectiveQuota(fq *utiltestingapi.FlavorQuotasWrapper) *utiltestingapi.EffectiveQuotaStatusWrapper {
+	return utiltestingapi.MakeEffectiveQuotaStatus().ResourceGroups(utiltestingapi.ResourceGroup(*fq.Obj()))
+}
+
 func TestDynamicQuotaOrchestratorEffectiveQuotaUpdateOrder(t *testing.T) {
 	features.SetFeatureGateDuringTest(t, features.DynamicQuotaOrchestration, true)
 	now := time.Now().Truncate(time.Second)
@@ -80,36 +84,23 @@ func TestDynamicQuotaOrchestratorEffectiveQuotaUpdateOrder(t *testing.T) {
 			Resource(corev1.ResourceMemory, "300").
 			Obj())
 
-	cpu25 := utiltestingapi.MakeEffectiveQuotaStatus().ResourceGroups(utiltestingapi.ResourceGroup(
-		*utiltestingapi.MakeFlavorQuotas("default").Resource(corev1.ResourceCPU, "25").Obj()))
-	cpu75 := utiltestingapi.MakeEffectiveQuotaStatus().ResourceGroups(utiltestingapi.ResourceGroup(
-		*utiltestingapi.MakeFlavorQuotas("default").Resource(corev1.ResourceCPU, "75").Obj()))
-	cpu100 := utiltestingapi.MakeEffectiveQuotaStatus().ResourceGroups(utiltestingapi.ResourceGroup(
-		*utiltestingapi.MakeFlavorQuotas("default").Resource(corev1.ResourceCPU, "100").Obj()))
-	memory100 := utiltestingapi.MakeEffectiveQuotaStatus().ResourceGroups(utiltestingapi.ResourceGroup(
-		*utiltestingapi.MakeFlavorQuotas("default").Resource(corev1.ResourceMemory, "100").Obj()))
-	memory150 := utiltestingapi.MakeEffectiveQuotaStatus().ResourceGroups(utiltestingapi.ResourceGroup(
-		*utiltestingapi.MakeFlavorQuotas("default").Resource(corev1.ResourceMemory, "150").Obj()))
-	cpu25Memory75 := utiltestingapi.MakeEffectiveQuotaStatus().ResourceGroups(utiltestingapi.ResourceGroup(
-		*utiltestingapi.MakeFlavorQuotas("default").
-			Resource(corev1.ResourceCPU, "25").
-			Resource(corev1.ResourceMemory, "75").
-			Obj()))
-	cpu75Memory25 := utiltestingapi.MakeEffectiveQuotaStatus().ResourceGroups(utiltestingapi.ResourceGroup(
-		*utiltestingapi.MakeFlavorQuotas("default").
-			Resource(corev1.ResourceCPU, "75").
-			Resource(corev1.ResourceMemory, "25").
-			Obj()))
-	cpu75Memory75 := utiltestingapi.MakeEffectiveQuotaStatus().ResourceGroups(utiltestingapi.ResourceGroup(
-		*utiltestingapi.MakeFlavorQuotas("default").
-			Resource(corev1.ResourceCPU, "75").
-			Resource(corev1.ResourceMemory, "75").
-			Obj()))
-	cpu50Memory50 := utiltestingapi.MakeEffectiveQuotaStatus().ResourceGroups(utiltestingapi.ResourceGroup(
-		*utiltestingapi.MakeFlavorQuotas("default").
-			Resource(corev1.ResourceCPU, "50").
-			Resource(corev1.ResourceMemory, "50").
-			Obj()))
+	cpu25 := singleFlavorEffectiveQuota(utiltestingapi.MakeFlavorQuotas("default").Resource(corev1.ResourceCPU, "25"))
+	cpu75 := singleFlavorEffectiveQuota(utiltestingapi.MakeFlavorQuotas("default").Resource(corev1.ResourceCPU, "75"))
+	cpu100 := singleFlavorEffectiveQuota(utiltestingapi.MakeFlavorQuotas("default").Resource(corev1.ResourceCPU, "100"))
+	memory100 := singleFlavorEffectiveQuota(utiltestingapi.MakeFlavorQuotas("default").Resource(corev1.ResourceMemory, "100"))
+	memory150 := singleFlavorEffectiveQuota(utiltestingapi.MakeFlavorQuotas("default").Resource(corev1.ResourceMemory, "150"))
+	cpu25Memory75 := singleFlavorEffectiveQuota(utiltestingapi.MakeFlavorQuotas("default").
+		Resource(corev1.ResourceCPU, "25").
+		Resource(corev1.ResourceMemory, "75"))
+	cpu75Memory25 := singleFlavorEffectiveQuota(utiltestingapi.MakeFlavorQuotas("default").
+		Resource(corev1.ResourceCPU, "75").
+		Resource(corev1.ResourceMemory, "25"))
+	cpu75Memory75 := singleFlavorEffectiveQuota(utiltestingapi.MakeFlavorQuotas("default").
+		Resource(corev1.ResourceCPU, "75").
+		Resource(corev1.ResourceMemory, "75"))
+	cpu50Memory50 := singleFlavorEffectiveQuota(utiltestingapi.MakeFlavorQuotas("default").
+		Resource(corev1.ResourceCPU, "50").
+		Resource(corev1.ResourceMemory, "50"))
 
 	type statusUpdate struct {
 		Kind            string
@@ -168,11 +159,9 @@ func TestDynamicQuotaOrchestratorEffectiveQuotaUpdateOrder(t *testing.T) {
 						Resource(corev1.ResourceCPU, "300").
 						Resource(corev1.ResourceMemory, "100", "", "50").
 						Obj()).
-					EffectiveQuotaStatus(utiltestingapi.MakeEffectiveQuotaStatus().ResourceGroups(utiltestingapi.ResourceGroup(
-						*utiltestingapi.MakeFlavorQuotas("default").
-							Resource(corev1.ResourceCPU, "25").
-							Resource(corev1.ResourceMemory, "75", "", "50").
-							Obj())).Obj()).
+					EffectiveQuotaStatus(singleFlavorEffectiveQuota(utiltestingapi.MakeFlavorQuotas("default").
+						Resource(corev1.ResourceCPU, "25").
+						Resource(corev1.ResourceMemory, "75", "", "50")).Obj()).
 					Obj(),
 				memoryHeavy.Clone().Name("cq-b").EffectiveQuotaStatus(cpu75Memory25.Clone().Obj()).Obj(),
 			},
@@ -180,21 +169,17 @@ func TestDynamicQuotaOrchestratorEffectiveQuotaUpdateOrder(t *testing.T) {
 				{
 					Kind: "ClusterQueue",
 					Name: "cq-a",
-					EffectiveQuotas: utiltestingapi.MakeEffectiveQuotaStatus().ResourceGroups(utiltestingapi.ResourceGroup(
-						*utiltestingapi.MakeFlavorQuotas("default").
-							Resource(corev1.ResourceCPU, "75").
-							Resource(corev1.ResourceMemory, "75", "", "50").
-							Obj())).Obj(),
+					EffectiveQuotas: singleFlavorEffectiveQuota(utiltestingapi.MakeFlavorQuotas("default").
+						Resource(corev1.ResourceCPU, "75").
+						Resource(corev1.ResourceMemory, "75", "", "50")).Obj(),
 				},
 				{Kind: "ClusterQueue", Name: "cq-b", EffectiveQuotas: cpu75Memory75.Clone().Obj()},
 				{
 					Kind: "ClusterQueue",
 					Name: "cq-a",
-					EffectiveQuotas: utiltestingapi.MakeEffectiveQuotaStatus().ResourceGroups(utiltestingapi.ResourceGroup(
-						*utiltestingapi.MakeFlavorQuotas("default").
-							Resource(corev1.ResourceCPU, "75").
-							Resource(corev1.ResourceMemory, "25", "", "25").
-							Obj())).Obj(),
+					EffectiveQuotas: singleFlavorEffectiveQuota(utiltestingapi.MakeFlavorQuotas("default").
+						Resource(corev1.ResourceCPU, "75").
+						Resource(corev1.ResourceMemory, "25", "", "25")).Obj(),
 				},
 				{Kind: "ClusterQueue", Name: "cq-b", EffectiveQuotas: cpu25Memory75.Clone().Obj()},
 			},
@@ -237,6 +222,34 @@ func TestDynamicQuotaOrchestratorEffectiveQuotaUpdateOrder(t *testing.T) {
 			wantStatusUpdates: []statusUpdate{
 				{Kind: "ClusterQueue", Name: "cq-b", EffectiveQuotas: cpu75.Clone().Obj()},
 				{Kind: "ClusterQueue", Name: "cq-c", EffectiveQuotas: memory100.Clone().Obj()},
+			},
+		},
+		"a failed increase defers removing a resource from spec.resourceGroups": {
+			cohorts: []*kueue.Cohort{root.Clone().Obj()},
+			clusterQueues: []*kueue.ClusterQueue{
+				utiltestingapi.MakeClusterQueue("cq-a").Cohort("root").
+					EffectiveQuotaStatus(cpu75.Clone().Obj()).
+					Obj(),
+				threeShares.Clone().Name("cq-b").EffectiveQuotaStatus(cpu25.Clone().Obj()).Obj(),
+			},
+			statusUpdateErrs: map[string]error{"cq-b": errInjectedStatusUpdate},
+			wantErr:          errInjectedStatusUpdate,
+			wantStatusUpdates: []statusUpdate{
+				{Kind: "ClusterQueue", Name: "cq-b", EffectiveQuotas: cpu100.Clone().Obj()},
+			},
+		},
+		"a ClusterQueue that removes a resource while gaining another drops the removed resource in the first pass": {
+			cohorts: []*kueue.Cohort{root.Clone().Obj()},
+			clusterQueues: []*kueue.ClusterQueue{
+				oneShare.Clone().Name("cq-a").EffectiveQuotaStatus(cpu25Memory75.Clone().Obj()).Obj(),
+				utiltestingapi.MakeClusterQueue("cq-b").Cohort("root").
+					ResourceGroup(*utiltestingapi.MakeFlavorQuotas("default").Resource(corev1.ResourceMemory, "1").Obj()).
+					EffectiveQuotaStatus(cpu75Memory25.Clone().Obj()).
+					Obj(),
+			},
+			wantStatusUpdates: []statusUpdate{
+				{Kind: "ClusterQueue", Name: "cq-a", EffectiveQuotas: cpu100.Clone().Obj()},
+				{Kind: "ClusterQueue", Name: "cq-b", EffectiveQuotas: memory100.Clone().Obj()},
 			},
 		},
 		"a ClusterQueue whose first update fails is not updated again": {
