@@ -395,10 +395,12 @@ func keepCurrentQuotas(
 // distributed capacity. A decrease waits for a later reconcile while an increase of the same flavor and resource
 // fails.
 //
-// The order does not help in two cases. effectiveQuotas cannot keep the quota of a flavor or resource that
+// The order does not help in three cases. effectiveQuotas cannot keep the quota of a flavor or resource that
 // spec.resourceGroups no longer lists, so a target that also increases a nominal quota loses that quota in the
-// first pass. And an expired effective quota is used again only after the ClusterQueue or Cohort controller
-// observes the new expirationTime, which can happen in any order.
+// first pass. An expired effective quota is used again only after the ClusterQueue or Cohort controller
+// observes the new expirationTime, which can happen in any order. And the scheduler cache gets ClusterQueue
+// and Cohort updates from two separate watches, so it can apply the decrease of one kind before the increase
+// of the other kind.
 func (r *Reconciler) applyEffectiveQuotas(
 	ctx context.Context,
 	orchestratorName string,

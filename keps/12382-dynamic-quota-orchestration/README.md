@@ -956,6 +956,9 @@ The order does not protect these cases:
 - The effective quota of an object is expired. Kueue uses the new effective
   quota only after the ClusterQueue or Cohort controller sets the
   `EffectiveQuotaActive` condition to `True`.
+- Quota moves between a ClusterQueue and a Cohort. Kueue watches ClusterQueues
+  and Cohorts separately, so the scheduler can observe the decrease before the
+  increase for a short time.
 
 ### Resource transformations and DRA resource mappings
 
@@ -1231,6 +1234,9 @@ Unit tests will cover:
   and the requeue for `expirationTime` (with a fake clock)
 - the source of truth helpers ignoring `status.effectiveQuotas` with
   `EffectiveQuotaActive=False`, and never expiring it without `expirationTime`
+- the order of `status.effectiveQuotas` updates in a redistribution: increases
+  before decreases, a current quota kept until the second pass, and no decrease
+  of a `(ResourceFlavor, resource)` pair after a failed increase of that pair
 
 #### Integration Tests
 
